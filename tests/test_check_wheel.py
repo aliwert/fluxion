@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import platform
 import struct
 import subprocess
 import sys
+import sysconfig
 import warnings
 import zipfile
 from collections.abc import Callable
@@ -27,40 +29,128 @@ LINUX_EXTENSION = "fluxion/_core.cpython-310-x86_64-linux-gnu.so"
 ZERO_DIGEST = base64.urlsafe_b64encode(b"\x00" * 32).rstrip(b"=").decode("ascii")
 
 
-def macho_arm64() -> bytes:
+MACHO_HEADER_SIZE = 32
+MACHO_SEGMENT_SIZE = 72
+MACHO_SECTION_SIZE = 80
+LC_SEGMENT_64 = 0x19
+ARM64_CPU = 0x0100000C
+X86_64_CPU = 0x01000007
+MH_BUNDLE = 8
+ELF_HEADER_SIZE = 64
+ELF_PROGRAM_HEADER_SIZE = 56
+PT_LOAD = 1
+PT_DYNAMIC = 2
+MAX_UINT64 = (1 << 64) - 1
+
+
+def macho_header(
+    *,
+    cpu_type: int = ARM64_CPU,
+    file_type: int = MH_BUNDLE,
+    ncmds: int = 1,
+    sizeofcmds: int = MACHO_SEGMENT_SIZE + MACHO_SECTION_SIZE,
+) -> bytes:
     return struct.pack(
         "<IiiIIIII",
         0xFEEDFACF,
-        0x0100000C,
+        cpu_type,
         0,
-        6,
+        file_type,
+        ncmds,
+        sizeofcmds,
         0,
+        0,
+    )
+
+
+def macho_section(
+    *,
+    sectname: bytes = b"__text",
+    segname: bytes = b"__TEXT",
+    address: int = 0x1000,
+    size: int = 16,
+    offset: int = 184,
+    flags: int = 0,
+) -> bytes:
+    return struct.pack(
+        "<16s16sQQIIIIIIII",
+        sectname,
+        segname,
+        address,
+        size,
+        offset,
+        0,
+        0,
+        0,
+        flags,
         0,
         0,
         0,
     )
+
+
+def macho_segment(
+    *,
+    segname: bytes = b"__TEXT",
+    vmaddr: int = 0,
+    vmsize: int = 0x2000,
+    fileoff: int = 0,
+    filesize: int = 200,
+    sections: tuple[bytes, ...] = (),
+) -> bytes:
+    cmdsize = MACHO_SEGMENT_SIZE + len(sections) * MACHO_SECTION_SIZE
+    command = struct.pack(
+        "<II16sQQQQiiII",
+        LC_SEGMENT_64,
+        cmdsize,
+        segname,
+        vmaddr,
+        vmsize,
+        fileoff,
+        filesize,
+        7,
+        5,
+        len(sections),
+        0,
+    )
+    return command + b"".join(sections)
+
+
+def macho_binary(cpu_type: int = ARM64_CPU) -> bytes:
+    section = macho_section()
+    segment = macho_segment(sections=(section,), filesize=200)
+    return (
+        macho_header(cpu_type=cpu_type, sizeofcmds=len(segment))
+        + segment
+        + b"\x00" * 16
+    )
+
+
+def macho_with_segment(
+    *,
+    vmaddr: int = 0,
+    vmsize: int = 0x2000,
+    fileoff: int = 0,
+    filesize: int = 200,
+    sections: tuple[bytes, ...] = (),
+    body: bytes = b"\x00" * 16,
+) -> bytes:
+    segment = macho_segment(
+        vmaddr=vmaddr,
+        vmsize=vmsize,
+        fileoff=fileoff,
+        filesize=filesize,
+        sections=sections,
+    )
+    return macho_header(cpu_type=ARM64_CPU, sizeofcmds=len(segment)) + segment + body
+
+
+def macho_arm64() -> bytes:
+    return macho_binary()
 
 
 def macho_x86_64() -> bytes:
-    return struct.pack(
-        "<IiiIIIII",
-        0xFEEDFACF,
-        0x01000007,
-        0,
-        6,
-        0,
-        0,
-        0,
-        0,
-    )
-
-
-def elf_x86_64() -> bytes:
-    return elf_header(62)
-
-
-def elf_aarch64() -> bytes:
-    return elf_header(183)
+    return macho_binary(X86_64_CPU)
 
 
 def elf_header(
@@ -70,12 +160,13 @@ def elf_header(
     phoff: int = 0,
     phentsize: int = 0,
     phnum: int = 0,
-    ehsize: int = 64,
+    ehsize: int = ELF_HEADER_SIZE,
+    file_type: int = 3,
 ) -> bytes:
     ident = b"\x7fELF" + bytes([2, 1, 1]) + b"\x00" * 9
     header = ident + struct.pack(
         "<HHIQQQIHHHHHH",
-        3,
+        file_type,
         machine,
         version,
         0,
@@ -89,8 +180,123 @@ def elf_header(
         0,
         0,
     )
-    assert len(header) == 64
+    assert len(header) == ELF_HEADER_SIZE
     return header
+
+
+def elf_program_header(
+    segment_type: int,
+    *,
+    offset: int,
+    filesize: int,
+    memsize: int,
+    vaddr: int = 0,
+    flags: int = 0,
+    align: int = 0x1000,
+) -> bytes:
+    return struct.pack(
+        "<IIQQQQQQ",
+        segment_type,
+        flags,
+        offset,
+        vaddr,
+        0,
+        filesize,
+        memsize,
+        align,
+    )
+
+
+def elf_with_phdrs(
+    phdrs: tuple[bytes, ...], *, body: bytes = b"", machine: int = 62
+) -> bytes:
+    phoff = ELF_HEADER_SIZE
+    header = elf_header(
+        machine,
+        phoff=phoff,
+        phentsize=ELF_PROGRAM_HEADER_SIZE,
+        phnum=len(phdrs),
+    )
+    return header + b"".join(phdrs) + body
+
+
+def elf_x86_64(*, align: int = 0x1000) -> bytes:
+    phdrs = (
+        elf_program_header(
+            PT_LOAD, offset=0, filesize=192, memsize=192, flags=5, align=align
+        ),
+        elf_program_header(
+            PT_DYNAMIC,
+            offset=176,
+            filesize=16,
+            memsize=16,
+            vaddr=176,
+            flags=6,
+            align=align,
+        ),
+    )
+    return elf_with_phdrs(phdrs, body=b"\x00" * 16)
+
+
+def elf_aarch64() -> bytes:
+    phdrs = (
+        elf_program_header(PT_LOAD, offset=0, filesize=192, memsize=192, flags=5),
+        elf_program_header(
+            PT_DYNAMIC, offset=176, filesize=16, memsize=16, vaddr=176, flags=6
+        ),
+    )
+    return elf_with_phdrs(phdrs, body=b"\x00" * 16, machine=183)
+
+
+def is_linux_x86_64() -> bool:
+    return sys.platform.startswith("linux") and platform.machine().lower() in {
+        "x86_64",
+        "amd64",
+    }
+
+
+def real_elf_path() -> Path | None:
+    candidates = [
+        Path("/lib/x86_64-linux-gnu/libc.so.6"),
+        Path("/usr/lib/x86_64-linux-gnu/libc.so.6"),
+        Path("/lib64/libc.so.6"),
+        Path("/usr/lib64/libc.so.6"),
+    ]
+    libdir = sysconfig.get_config_var("LIBDIR")
+    if isinstance(libdir, str) and libdir:
+        candidates.append(Path(libdir) / "libc.so.6")
+    for directory in (
+        Path("/lib/x86_64-linux-gnu"),
+        Path("/usr/lib/x86_64-linux-gnu"),
+        Path("/lib64"),
+        Path("/usr/lib64"),
+    ):
+        for name in ("libc.so.6", "libm.so.6", "libpthread.so.0", "libdl.so.2"):
+            candidates.append(directory / name)
+
+    seen: set[Path] = set()
+    for path in candidates:
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        if (
+            len(data) >= ELF_HEADER_SIZE
+            and data[:4] == b"\x7fELF"
+            and data[4] == 2
+            and data[5] == 1
+            and data[6] == 1
+            and struct.unpack_from("<H", data, 16)[0] == 3
+            and struct.unpack_from("<H", data, 18)[0] == 62
+        ):
+            return path
+    return None
+
+
+REAL_ELF_PATH = real_elf_path()
 
 
 def source_members() -> dict[str, bytes]:
@@ -221,6 +427,7 @@ def make_wheel(
     record_transform: Callable[[str], str] | None = None,
     record_algorithm: str = "sha256",
     duplicate: tuple[str, ...] = (),
+    write_order: tuple[str, ...] = (),
     filename: str | None = None,
 ) -> Path:
     abi = f"cp{python_version.replace('.', '')}"
@@ -257,17 +464,26 @@ def make_wheel(
     if filename is None:
         filename = f"fluxion-0.1.0-{abi}-{abi}-{filename_platform}.whl"
     wheel = tmp_path / filename
+    unrecorded = unrecorded_members or {}
+    ordered_names = [
+        name for name in write_order if name in members or name in unrecorded
+    ]
     with zipfile.ZipFile(wheel, "w", zipfile.ZIP_DEFLATED) as archive:
-        for name, data in members.items():
+        for name in ordered_names:
+            data = members[name] if name in members else unrecorded[name]
             archive.writestr(name, data)
+        for name, data in members.items():
+            if name not in ordered_names:
+                archive.writestr(name, data)
         if include_record:
             archive.writestr(record_path, record.encode())
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
             for name in duplicate:
                 archive.writestr(name, members[name])
-        for name, data in (unrecorded_members or {}).items():
-            archive.writestr(name, data)
+        for name, data in unrecorded.items():
+            if name not in ordered_names:
+                archive.writestr(name, data)
     return wheel
 
 
@@ -491,6 +707,9 @@ def test_rejects_duplicate_record_entries(tmp_path: Path) -> None:
     [
         "linux_x86_64",
         "manylinux_2_17_aarch64",
+        "manylinux_2_5_x86_64",
+        "manylinux_2_12_x86_64",
+        "manylinux2010_x86_64",
         "manylinux_2_28_x86_64",
     ],
 )
@@ -508,6 +727,48 @@ def test_rejects_linux_platform_tags_without_required_target(
 
 def test_rejects_missing_native_extension(tmp_path: Path) -> None:
     wheel = make_wheel(tmp_path, omit=(MACOS_EXTENSION,))
+    assert_rejected(run_validator(wheel), "expected exactly one native extension")
+
+
+@pytest.mark.parametrize(
+    "unexpected_extension",
+    [
+        "fluxion/evil.so",
+        "fluxion/evil.SO",
+        "fluxion/evil.So",
+        "fluxion/nested/evil.so",
+        "fluxion/nested/evil.SO",
+        "fluxion/evil.pyd",
+        "fluxion/evil.PYD",
+        "fluxion/evil.Pyd",
+        "fluxion/nested/evil.pyd",
+        "fluxion/nested/evil.PYD",
+    ],
+)
+def test_rejects_unexpected_native_extensions(
+    tmp_path: Path, unexpected_extension: str
+) -> None:
+    wheel = make_wheel(tmp_path, extra_members={unexpected_extension: b"x"})
+    assert_rejected(run_validator(wheel), "unexpected native extension")
+
+
+@pytest.mark.parametrize(
+    "extension",
+    [
+        "fluxion/_core.cpython-310-darwin.SO",
+        "fluxion/_CORE.cpython-310-darwin.so",
+        "fluxion/_core.CPYTHON-310-darwin.so",
+    ],
+)
+def test_rejects_case_variants_of_expected_native_extension(
+    tmp_path: Path, extension: str
+) -> None:
+    wheel = make_wheel(tmp_path, extension=extension)
+    assert_rejected(run_validator(wheel), "unexpected name")
+
+
+def test_rejects_multiple_core_extension_candidates(tmp_path: Path) -> None:
+    wheel = make_wheel(tmp_path, extra_members={"fluxion/_core.evil.so": b"x"})
     assert_rejected(run_validator(wheel), "expected exactly one native extension")
 
 
@@ -546,9 +807,7 @@ def test_accepts_canonical_extension_names(
     tmp_path: Path, python_version: str, platform: str
 ) -> None:
     wheel = make_wheel(tmp_path, python_version=python_version, platform=platform)
-    assert_valid(
-        run_validator(wheel, platform=platform, python_version=python_version)
-    )
+    assert_valid(run_validator(wheel, platform=platform, python_version=python_version))
 
 
 @pytest.mark.parametrize(
@@ -588,9 +847,7 @@ def test_rejects_weak_record_hashes(tmp_path: Path, algorithm: str) -> None:
         platform="linux-x86_64",
         record_algorithm=algorithm,
     )
-    assert_rejected(
-        run_validator(wheel, platform="linux-x86_64"), "weaker than sha256"
-    )
+    assert_rejected(run_validator(wheel, platform="linux-x86_64"), "weaker than sha256")
 
 
 def test_valid_sha256_record(tmp_path: Path) -> None:
@@ -627,9 +884,7 @@ def test_rejects_newer_manylinux_without_target(tmp_path: Path) -> None:
         filename_platform=newer,
         wheel_tags=(f"{ABI}-{ABI}-{newer}",),
     )
-    assert_rejected(
-        run_validator(wheel, platform="linux-x86_64"), "required platform"
-    )
+    assert_rejected(run_validator(wheel, platform="linux-x86_64"), "required platform")
 
 
 def test_rejects_wrong_arch_manylinux_with_target(tmp_path: Path) -> None:
@@ -647,12 +902,82 @@ def test_rejects_wrong_arch_manylinux_with_target(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    "additional_platform",
+    [
+        "manylinux_2_5_x86_64",
+        "manylinux_2_12_x86_64",
+        "manylinux2010_x86_64",
+    ],
+)
+def test_valid_linux_lower_manylinux_with_target(
+    tmp_path: Path, additional_platform: str
+) -> None:
+    # Lower glibc baselines are more broadly compatible, so additional tags are
+    # valid as long as the required 2.17/2014 baseline is also declared.
+    wheel = make_wheel(
+        tmp_path,
+        platform="linux-x86_64",
+        filename_platform=f"{LINUX_PLATFORM}.{additional_platform}",
+        wheel_tags=(
+            f"{ABI}-{ABI}-{LINUX_PLATFORM}",
+            f"{ABI}-{ABI}-{additional_platform}",
+        ),
+    )
+    assert_valid(run_validator(wheel, platform="linux-x86_64"))
+
+
+@pytest.mark.parametrize(
+    "equivalent_platform",
+    [
+        "manylinux_2_12_x86_64",
+        "manylinux2010_x86_64",
+    ],
+)
+def test_equivalent_linux_aliases_have_consistent_behavior(
+    tmp_path: Path, equivalent_platform: str
+) -> None:
+    wheel = make_wheel(
+        tmp_path,
+        platform="linux-x86_64",
+        filename_platform=f"{LINUX_PLATFORM}.{equivalent_platform}",
+        wheel_tags=(
+            f"{ABI}-{ABI}-{LINUX_PLATFORM}",
+            f"{ABI}-{ABI}-{equivalent_platform}",
+        ),
+    )
+    assert_valid(run_validator(wheel, platform="linux-x86_64"))
+
+
+@pytest.mark.parametrize(
+    "malformed_platform",
+    [
+        "manylinux_2_x86_64",
+        "manylinux_2_017_x86_64",
+        "manylinux_2_17_x86_64_extra",
+        "manylinux2016_x86_64",
+    ],
+)
+def test_rejects_malformed_manylinux_platforms(
+    tmp_path: Path, malformed_platform: str
+) -> None:
+    wheel = make_wheel(
+        tmp_path,
+        platform="linux-x86_64",
+        filename_platform=f"{LINUX_PLATFORM}.{malformed_platform}",
+        wheel_tags=(
+            f"{ABI}-{ABI}-{LINUX_PLATFORM}",
+            f"{ABI}-{ABI}-{malformed_platform}",
+        ),
+    )
+    assert_rejected(
+        run_validator(wheel, platform="linux-x86_64"), "unexpected platform tag"
+    )
+
+
 def test_accepts_metadata_body_with_header_like_lines(tmp_path: Path) -> None:
     custom = metadata() + (
-        b"\nLong description.\n"
-        b"Name: evil\n"
-        b"Version: 9.9.9\n"
-        b"Requires-Dist: numpy\n"
+        b"\nLong description.\nName: evil\nVersion: 9.9.9\nRequires-Dist: numpy\n"
     )
     wheel = make_wheel(
         tmp_path,
@@ -723,6 +1048,127 @@ def test_rejects_missing_required_metadata(tmp_path: Path) -> None:
     assert_rejected(run_validator(wheel), "unexpected License metadata")
 
 
+@pytest.mark.parametrize("version", ["2.1", "2.2", "2.3", "2.4"])
+def test_accepts_supported_metadata_versions(tmp_path: Path, version: str) -> None:
+    custom = metadata().replace(
+        b"Metadata-Version: 2.4\n",
+        f"Metadata-Version: {version}\n".encode(),
+    )
+    wheel = make_wheel(
+        tmp_path,
+        extra_members={f"{DIST_INFO}/METADATA": custom},
+    )
+    assert_valid(run_validator(wheel))
+
+
+@pytest.mark.parametrize(
+    "custom, fragment",
+    [
+        (
+            metadata().replace(b"Metadata-Version: 2.4\n", b""),
+            "expected exactly one Metadata-Version header",
+        ),
+        (
+            metadata().replace(
+                b"Metadata-Version: 2.4\n",
+                b"Metadata-Version: 2\n",
+            ),
+            "malformed Metadata-Version",
+        ),
+        (
+            metadata().replace(
+                b"Metadata-Version: 2.4\n",
+                b"Metadata-Version: 2.4.0\n",
+            ),
+            "malformed Metadata-Version",
+        ),
+        (
+            metadata().replace(
+                b"Metadata-Version: 2.4\n",
+                b"Metadata-Version: 2.0\n",
+            ),
+            "unsupported Metadata-Version",
+        ),
+        (
+            metadata().replace(
+                b"Metadata-Version: 2.4\n",
+                b"Metadata-Version: 3.0\n",
+            ),
+            "unsupported Metadata-Version",
+        ),
+        (
+            metadata().replace(
+                b"Metadata-Version: 2.4\n",
+                b"Metadata-Version: 999\n",
+            ),
+            "malformed Metadata-Version",
+        ),
+        (
+            metadata() + b"Metadata-Version: 2.4\n",
+            "expected exactly one Metadata-Version header",
+        ),
+    ],
+)
+def test_rejects_invalid_metadata_versions(
+    tmp_path: Path, custom: bytes, fragment: str
+) -> None:
+    wheel = make_wheel(
+        tmp_path,
+        extra_members={f"{DIST_INFO}/METADATA": custom},
+    )
+    assert_rejected(run_validator(wheel), fragment)
+
+
+@pytest.mark.parametrize(
+    "custom, fragment",
+    [
+        (
+            wheel_metadata((f"{ABI}-{ABI}-{MACOS_PLATFORM}",)).replace(
+                b"Wheel-Version: 1.0\n", b""
+            ),
+            "expected exactly one Wheel-Version header",
+        ),
+        (
+            wheel_metadata((f"{ABI}-{ABI}-{MACOS_PLATFORM}",)).replace(
+                b"Wheel-Version: 1.0\n", b"Wheel-Version: 1\n"
+            ),
+            "malformed Wheel-Version",
+        ),
+        (
+            wheel_metadata((f"{ABI}-{ABI}-{MACOS_PLATFORM}",)).replace(
+                b"Wheel-Version: 1.0\n", b"Wheel-Version: 1.0.0\n"
+            ),
+            "malformed Wheel-Version",
+        ),
+        (
+            wheel_metadata((f"{ABI}-{ABI}-{MACOS_PLATFORM}",)).replace(
+                b"Wheel-Version: 1.0\n", b"Wheel-Version: 1.1\n"
+            ),
+            "unsupported Wheel-Version",
+        ),
+        (
+            wheel_metadata((f"{ABI}-{ABI}-{MACOS_PLATFORM}",)).replace(
+                b"Wheel-Version: 1.0\n", b"Wheel-Version: 2.0\n"
+            ),
+            "unsupported Wheel-Version",
+        ),
+        (
+            wheel_metadata((f"{ABI}-{ABI}-{MACOS_PLATFORM}",))
+            + b"Wheel-Version: 1.0\n",
+            "expected exactly one Wheel-Version header",
+        ),
+    ],
+)
+def test_rejects_invalid_wheel_versions(
+    tmp_path: Path, custom: bytes, fragment: str
+) -> None:
+    wheel = make_wheel(
+        tmp_path,
+        extra_members={f"{DIST_INFO}/WHEEL": custom},
+    )
+    assert_rejected(run_validator(wheel), fragment)
+
+
 def test_rejects_malformed_metadata(tmp_path: Path) -> None:
     custom = (
         b"Metadata-Version: 2.4\n"
@@ -759,15 +1205,371 @@ def test_rejects_truncated_macho_header(tmp_path: Path) -> None:
     assert_rejected(run_validator(wheel), "truncated Mach-O header")
 
 
+def test_rejects_macho_with_zero_load_commands(tmp_path: Path) -> None:
+    binary = macho_header(ncmds=0, sizeofcmds=0)
+    wheel = make_wheel(tmp_path, binary=binary)
+    assert_rejected(run_validator(wheel), "no load commands")
+
+
+def test_rejects_macho_command_with_invalid_size(tmp_path: Path) -> None:
+    binary = macho_header(ncmds=1, sizeofcmds=8) + struct.pack("<II", LC_SEGMENT_64, 4)
+    wheel = make_wheel(tmp_path, binary=binary)
+    assert_rejected(run_validator(wheel), "invalid Mach-O load command size")
+
+
+def test_rejects_macho_command_exceeding_sizeofcmds(tmp_path: Path) -> None:
+    binary = macho_header(ncmds=1, sizeofcmds=8) + struct.pack("<II", LC_SEGMENT_64, 16)
+    wheel = make_wheel(tmp_path, binary=binary)
+    assert_rejected(run_validator(wheel), "exceeds sizeofcmds")
+
+
+def test_rejects_truncated_macho_load_commands(tmp_path: Path) -> None:
+    binary = macho_header(ncmds=1, sizeofcmds=16) + b"\x00" * 8
+    wheel = make_wheel(tmp_path, binary=binary)
+    assert_rejected(run_validator(wheel), "truncated Mach-O load commands")
+
+
+def test_rejects_macho_segment_with_truncated_sections(tmp_path: Path) -> None:
+    command = struct.pack(
+        "<II16sQQQQiiII",
+        LC_SEGMENT_64,
+        MACHO_SEGMENT_SIZE,
+        b"__TEXT",
+        0,
+        0x1000,
+        0,
+        200,
+        7,
+        5,
+        1,
+        0,
+    )
+    binary = macho_header(ncmds=1, sizeofcmds=len(command)) + command
+    wheel = make_wheel(tmp_path, binary=binary)
+    assert_rejected(run_validator(wheel), "truncated Mach-O segment sections")
+
+
+def test_rejects_macho_segment_exceeding_file_bounds(tmp_path: Path) -> None:
+    command = macho_segment(sections=(), filesize=9999)
+    binary = macho_header(ncmds=1, sizeofcmds=len(command)) + command
+    wheel = make_wheel(tmp_path, binary=binary)
+    assert_rejected(run_validator(wheel), "Mach-O segment exceeds file bounds")
+
+
+def test_rejects_macho_section_exceeding_segment_bounds(tmp_path: Path) -> None:
+    section = macho_section(offset=184, size=16)
+    command = macho_segment(sections=(section,), filesize=190)
+    binary = macho_header(ncmds=1, sizeofcmds=len(command)) + command + b"\x00" * 16
+    wheel = make_wheel(tmp_path, binary=binary)
+    assert_rejected(run_validator(wheel), "Mach-O section exceeds segment bounds")
+
+
+def test_accepts_valid_macho_file_backed_section(tmp_path: Path) -> None:
+    wheel = make_wheel(tmp_path, binary=macho_arm64())
+    assert_valid(run_validator(wheel))
+
+
+def test_rejects_macho_section_below_segment_virtual_range(tmp_path: Path) -> None:
+    section = macho_section(address=0x800, size=16)
+    binary = macho_with_segment(
+        vmaddr=0x1000, vmsize=0x1000, sections=(section,), filesize=200
+    )
+    wheel = make_wheel(tmp_path, binary=binary)
+    assert_rejected(run_validator(wheel), "segment virtual bounds")
+
+
+def test_rejects_macho_section_above_segment_virtual_range(tmp_path: Path) -> None:
+    section = macho_section(address=0x2000, size=16)
+    binary = macho_with_segment(
+        vmaddr=0, vmsize=0x1000, sections=(section,), filesize=200
+    )
+    wheel = make_wheel(tmp_path, binary=binary)
+    assert_rejected(run_validator(wheel), "segment virtual bounds")
+
+
+def test_rejects_macho_section_virtual_range_overflow(tmp_path: Path) -> None:
+    section = macho_section(address=MAX_UINT64 - 8, size=16)
+    binary = macho_with_segment(
+        vmaddr=0, vmsize=MAX_UINT64, sections=(section,), filesize=200
+    )
+    wheel = make_wheel(tmp_path, binary=binary)
+    assert_rejected(run_validator(wheel), "section virtual range overflows")
+
+
+def test_rejects_macho_segment_virtual_range_overflow(tmp_path: Path) -> None:
+    binary = macho_with_segment(vmaddr=MAX_UINT64 - 8, vmsize=16, filesize=0, body=b"")
+    wheel = make_wheel(tmp_path, binary=binary)
+    assert_rejected(run_validator(wheel), "segment virtual range overflows")
+
+
+def test_accepts_valid_macho_zerofill_section(tmp_path: Path) -> None:
+    section = macho_section(address=0x1000, size=16, offset=0, flags=1)
+    binary = macho_with_segment(
+        vmaddr=0, vmsize=0x2000, sections=(section,), filesize=200
+    )
+    wheel = make_wheel(tmp_path, binary=binary)
+    assert_valid(run_validator(wheel))
+
+
+def test_rejects_macho_zerofill_section_outside_segment_virtual_range(
+    tmp_path: Path,
+) -> None:
+    section = macho_section(address=0x2000, size=16, offset=0, flags=1)
+    binary = macho_with_segment(
+        vmaddr=0, vmsize=0x2000, sections=(section,), filesize=200
+    )
+    wheel = make_wheel(tmp_path, binary=binary)
+    assert_rejected(run_validator(wheel), "segment virtual bounds")
+
+
+def test_rejects_elf_with_zero_program_headers(tmp_path: Path) -> None:
+    wheel = make_wheel(
+        tmp_path,
+        platform="linux-x86_64",
+        binary=elf_header(62),
+    )
+    assert_rejected(run_validator(wheel, platform="linux-x86_64"), "no program headers")
+
+
+def test_rejects_elf_without_dynamic_segment(tmp_path: Path) -> None:
+    phdrs = (elf_program_header(PT_LOAD, offset=0, filesize=120, memsize=120, flags=5),)
+    wheel = make_wheel(
+        tmp_path,
+        platform="linux-x86_64",
+        binary=elf_with_phdrs(phdrs),
+    )
+    assert_rejected(run_validator(wheel, platform="linux-x86_64"), "no dynamic segment")
+
+
+def test_rejects_elf_with_invalid_program_header_size(tmp_path: Path) -> None:
+    binary = elf_header(62, phoff=64, phentsize=32, phnum=1) + b"\x00" * 32
+    wheel = make_wheel(tmp_path, platform="linux-x86_64", binary=binary)
+    assert_rejected(
+        run_validator(wheel, platform="linux-x86_64"),
+        "invalid ELF program header size",
+    )
+
+
+def test_rejects_elf_with_out_of_bounds_dynamic_segment(tmp_path: Path) -> None:
+    phdrs = (
+        elf_program_header(PT_LOAD, offset=0, filesize=192, memsize=192, flags=5),
+        elf_program_header(PT_DYNAMIC, offset=999, filesize=16, memsize=16, flags=6),
+    )
+    wheel = make_wheel(
+        tmp_path,
+        platform="linux-x86_64",
+        binary=elf_with_phdrs(phdrs, body=b"\x00" * 16),
+    )
+    assert_rejected(
+        run_validator(wheel, platform="linux-x86_64"), "ELF segment exceeds file bounds"
+    )
+
+
+@pytest.mark.parametrize("align", [0, 1])
+def test_accepts_elf_without_alignment_constraint(tmp_path: Path, align: int) -> None:
+    wheel = make_wheel(
+        tmp_path,
+        platform="linux-x86_64",
+        binary=elf_x86_64(align=align),
+    )
+    assert_valid(run_validator(wheel, platform="linux-x86_64"))
+
+
+def test_accepts_valid_elf_power_of_two_alignment(tmp_path: Path) -> None:
+    wheel = make_wheel(
+        tmp_path,
+        platform="linux-x86_64",
+        binary=elf_x86_64(align=0x2000),
+    )
+    assert_valid(run_validator(wheel, platform="linux-x86_64"))
+
+
+def test_rejects_elf_non_power_of_two_alignment(tmp_path: Path) -> None:
+    wheel = make_wheel(
+        tmp_path,
+        platform="linux-x86_64",
+        binary=elf_x86_64(align=3),
+    )
+    assert_rejected(run_validator(wheel, platform="linux-x86_64"), "not a power of two")
+
+
+def test_rejects_elf_load_offset_virtual_address_incongruence(
+    tmp_path: Path,
+) -> None:
+    phdrs = (
+        elf_program_header(
+            PT_LOAD, offset=0, filesize=192, memsize=192, vaddr=1, flags=5
+        ),
+        elf_program_header(
+            PT_DYNAMIC,
+            offset=176,
+            filesize=16,
+            memsize=16,
+            vaddr=176,
+            flags=6,
+        ),
+    )
+    wheel = make_wheel(
+        tmp_path,
+        platform="linux-x86_64",
+        binary=elf_with_phdrs(phdrs, body=b"\x00" * 16),
+    )
+    assert_rejected(run_validator(wheel, platform="linux-x86_64"), "not aligned")
+
+
+def test_rejects_elf_dynamic_offset_virtual_address_incongruence(
+    tmp_path: Path,
+) -> None:
+    phdrs = (
+        elf_program_header(PT_LOAD, offset=0, filesize=192, memsize=192, flags=5),
+        elf_program_header(
+            PT_DYNAMIC,
+            offset=176,
+            filesize=16,
+            memsize=16,
+            vaddr=177,
+            flags=6,
+        ),
+    )
+    wheel = make_wheel(
+        tmp_path,
+        platform="linux-x86_64",
+        binary=elf_with_phdrs(phdrs, body=b"\x00" * 16),
+    )
+    assert_rejected(run_validator(wheel, platform="linux-x86_64"), "not aligned")
+
+
+def test_rejects_elf_dynamic_outside_load_file_range(tmp_path: Path) -> None:
+    phdrs = (
+        elf_program_header(PT_LOAD, offset=0, filesize=100, memsize=100, flags=5),
+        elf_program_header(
+            PT_DYNAMIC,
+            offset=176,
+            filesize=16,
+            memsize=16,
+            vaddr=176,
+            flags=6,
+        ),
+    )
+    wheel = make_wheel(
+        tmp_path,
+        platform="linux-x86_64",
+        binary=elf_with_phdrs(phdrs, body=b"\x00" * 16),
+    )
+    assert_rejected(run_validator(wheel, platform="linux-x86_64"), "not contained")
+
+
+def test_rejects_elf_dynamic_outside_load_memory_range(tmp_path: Path) -> None:
+    phdrs = (
+        elf_program_header(PT_LOAD, offset=0, filesize=192, memsize=192, flags=5),
+        elf_program_header(
+            PT_DYNAMIC,
+            offset=176,
+            filesize=16,
+            memsize=16,
+            vaddr=0x1000 + 176,
+            flags=6,
+        ),
+    )
+    wheel = make_wheel(
+        tmp_path,
+        platform="linux-x86_64",
+        binary=elf_with_phdrs(phdrs, body=b"\x00" * 16),
+    )
+    assert_rejected(run_validator(wheel, platform="linux-x86_64"), "not contained")
+
+
+def test_rejects_elf_load_file_size_exceeding_memory_size(tmp_path: Path) -> None:
+    phdrs = (
+        elf_program_header(PT_LOAD, offset=0, filesize=192, memsize=100, flags=5),
+        elf_program_header(
+            PT_DYNAMIC,
+            offset=176,
+            filesize=16,
+            memsize=16,
+            vaddr=176,
+            flags=6,
+        ),
+    )
+    wheel = make_wheel(
+        tmp_path,
+        platform="linux-x86_64",
+        binary=elf_with_phdrs(phdrs, body=b"\x00" * 16),
+    )
+    assert_rejected(
+        run_validator(wheel, platform="linux-x86_64"),
+        "file size exceeds memory size",
+    )
+
+
+def test_rejects_elf_load_virtual_range_overflow(tmp_path: Path) -> None:
+    phdrs = (
+        elf_program_header(
+            PT_LOAD,
+            offset=0,
+            filesize=0,
+            memsize=16,
+            vaddr=MAX_UINT64 - 8,
+            flags=5,
+            align=1,
+        ),
+    )
+    wheel = make_wheel(
+        tmp_path,
+        platform="linux-x86_64",
+        binary=elf_with_phdrs(phdrs),
+    )
+    assert_rejected(
+        run_validator(wheel, platform="linux-x86_64"),
+        "virtual range overflows",
+    )
+
+
+def test_rejects_elf_dynamic_virtual_range_overflow(tmp_path: Path) -> None:
+    phdrs = (
+        elf_program_header(PT_LOAD, offset=0, filesize=192, memsize=192, flags=5),
+        elf_program_header(
+            PT_DYNAMIC,
+            offset=176,
+            filesize=16,
+            memsize=16,
+            vaddr=MAX_UINT64 - 8,
+            flags=6,
+            align=1,
+        ),
+    )
+    wheel = make_wheel(
+        tmp_path,
+        platform="linux-x86_64",
+        binary=elf_with_phdrs(phdrs, body=b"\x00" * 16),
+    )
+    assert_rejected(
+        run_validator(wheel, platform="linux-x86_64"),
+        "virtual range overflows",
+    )
+
+
+def test_valid_real_linux_elf_shared_object(tmp_path: Path) -> None:
+    if not is_linux_x86_64():
+        pytest.skip("real ELF validation requires Linux x86_64")
+    if REAL_ELF_PATH is None:
+        pytest.fail("no suitable x86_64 ELF shared object found")
+    assert REAL_ELF_PATH is not None
+    wheel = make_wheel(
+        tmp_path,
+        platform="linux-x86_64",
+        binary=REAL_ELF_PATH.read_bytes(),
+    )
+    assert_valid(run_validator(wheel, platform="linux-x86_64"))
+
+
 def test_rejects_elf_with_invalid_header_version(tmp_path: Path) -> None:
     wheel = make_wheel(
         tmp_path,
         platform="linux-x86_64",
         binary=elf_header(62, version=0),
     )
-    assert_rejected(
-        run_validator(wheel, platform="linux-x86_64"), "ELF header version"
-    )
+    assert_rejected(run_validator(wheel, platform="linux-x86_64"), "ELF header version")
 
 
 def test_rejects_elf_with_out_of_bounds_program_headers(tmp_path: Path) -> None:
@@ -776,9 +1578,7 @@ def test_rejects_elf_with_out_of_bounds_program_headers(tmp_path: Path) -> None:
         platform="linux-x86_64",
         binary=elf_header(62, phoff=99999, phentsize=56, phnum=3),
     )
-    assert_rejected(
-        run_validator(wheel, platform="linux-x86_64"), "program header"
-    )
+    assert_rejected(run_validator(wheel, platform="linux-x86_64"), "program header")
 
 
 def test_rejects_truncated_elf_header(tmp_path: Path) -> None:
@@ -832,3 +1632,175 @@ def test_rejects_case_insensitive_archive_paths(tmp_path: Path) -> None:
         extra_members={"Fluxion/__init__.py": b"x"},
     )
     assert_rejected(run_validator(wheel), "case-insensitive duplicate path")
+
+
+@pytest.mark.parametrize("file_first", [False, True])
+def test_rejects_file_directory_prefix_collisions(
+    tmp_path: Path, file_first: bool
+) -> None:
+    wheel = make_wheel(
+        tmp_path,
+        extra_members={"fluxion": b"x"},
+        write_order=("fluxion",) if file_first else (),
+    )
+    assert_rejected(run_validator(wheel), "file/directory collision")
+
+
+def test_rejects_unicode_normalization_collisions(tmp_path: Path) -> None:
+    wheel = make_wheel(
+        tmp_path,
+        extra_members={
+            "fluxion/caf\u00e9.py": b"nfc",
+            "fluxion/cafe\u0301.py": b"nfd",
+        },
+    )
+    assert_rejected(run_validator(wheel), "Unicode normalization collision")
+
+
+def test_rejects_implicit_unicode_directory_collisions(tmp_path: Path) -> None:
+    wheel = make_wheel(
+        tmp_path,
+        extra_members={
+            "fluxion/caf\u00e9/x.txt": b"nfc",
+            "fluxion/cafe\u0301/y.txt": b"nfd",
+        },
+    )
+    assert_rejected(run_validator(wheel), "duplicate directory path")
+
+
+@pytest.mark.parametrize("directory_first", [False, True])
+def test_rejects_implicit_explicit_unicode_directory_collisions(
+    tmp_path: Path, directory_first: bool
+) -> None:
+    directory = "fluxion/caf\u00e9/"
+    wheel = make_wheel(
+        tmp_path,
+        extra_members={"fluxion/cafe\u0301/x.txt": b"nfd"},
+        unrecorded_members={directory: b""},
+        write_order=(directory,) if directory_first else (),
+    )
+    assert_rejected(run_validator(wheel), "duplicate directory path")
+
+
+def test_accepts_distinct_unicode_directory_names(tmp_path: Path) -> None:
+    wheel = make_wheel(
+        tmp_path,
+        extra_members={
+            "fluxion/caf\u00e9/x.txt": b"nfc",
+            "fluxion/na\u00efve/y.txt": b"nfc",
+        },
+    )
+    assert_valid(run_validator(wheel))
+
+
+def test_rejects_nested_dist_info_directories(tmp_path: Path) -> None:
+    wheel = make_wheel(
+        tmp_path,
+        extra_members={f"{DIST_INFO}/evil.dist-info/foo.txt": b"evil"},
+    )
+    assert_rejected(run_validator(wheel), "unexpected .dist-info")
+
+
+@pytest.mark.parametrize(
+    "name, fragment",
+    [
+        ("fluxion./__init__.py", "Windows-unsafe path"),
+        ("fluxion /__init__.py", "Windows-unsafe path"),
+        ("fluxion/py.typed.", "Windows-unsafe path"),
+        ("fluxion/py.typed ", "Windows-unsafe path"),
+        (f"{DIST_INFO}/evil./foo.txt", "Windows-unsafe path"),
+        (f"{DIST_INFO}/evil /foo.txt", "Windows-unsafe path"),
+        (f"{DIST_INFO}./METADATA", "Windows-unsafe path"),
+        (f"{DIST_INFO} /METADATA", "Windows-unsafe path"),
+        (f"{DIST_INFO}/evil.dist-info./foo.txt", "Windows-unsafe path"),
+        (f"{DIST_INFO}/evil.dist-info /foo.txt", "Windows-unsafe path"),
+        ("EVIL.DIST-INFO/METADATA", "unexpected .dist-info"),
+        (f"{DIST_INFO}/EVIL.DIST-INFO/foo.txt", "unexpected .dist-info"),
+    ],
+)
+def test_rejects_windows_unsafe_and_uppercase_dist_info_paths(
+    tmp_path: Path, name: str, fragment: str
+) -> None:
+    wheel = make_wheel(tmp_path, extra_members={name: b"x"})
+    assert_rejected(run_validator(wheel), fragment)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["fluxion./", "fluxion /", f"{DIST_INFO}./", f"{DIST_INFO} /"],
+)
+def test_rejects_windows_unsafe_explicit_directory_entries(
+    tmp_path: Path, name: str
+) -> None:
+    wheel = make_wheel(tmp_path, unrecorded_members={name: b""})
+    assert_rejected(run_validator(wheel), "Windows-unsafe path")
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["EVIL.DIST-INFO/", f"{DIST_INFO}/EVIL.DIST-INFO/"],
+)
+def test_rejects_uppercase_dist_info_directory_entries(
+    tmp_path: Path, name: str
+) -> None:
+    wheel = make_wheel(tmp_path, unrecorded_members={name: b""})
+    assert_rejected(run_validator(wheel), "unexpected .dist-info")
+
+
+@pytest.mark.parametrize("extra_first", [False, True])
+def test_rejects_windows_normalization_collisions(
+    tmp_path: Path, extra_first: bool
+) -> None:
+    extra = "fluxion./__init__.py"
+    wheel = make_wheel(
+        tmp_path,
+        extra_members={extra: b"x"},
+        write_order=(extra,) if extra_first else (),
+    )
+    assert_rejected(run_validator(wheel), "Windows-unsafe path")
+
+
+@pytest.mark.parametrize("file_first", [False, True])
+def test_rejects_case_insensitive_file_directory_collisions(
+    tmp_path: Path, file_first: bool
+) -> None:
+    wheel = make_wheel(
+        tmp_path,
+        extra_members={"Fluxion": b"x"},
+        write_order=("Fluxion",) if file_first else (),
+    )
+    assert_rejected(run_validator(wheel), "file/directory collision")
+
+
+@pytest.mark.parametrize("directory_first", [False, True])
+def test_rejects_case_insensitive_directory_collisions(
+    tmp_path: Path, directory_first: bool
+) -> None:
+    extra = "Fluxion/"
+    wheel = make_wheel(
+        tmp_path,
+        extra_members={extra: b""},
+        write_order=(extra,) if directory_first else (),
+    )
+    assert_rejected(run_validator(wheel), "duplicate directory path")
+
+
+def test_accepts_ordinary_paths_with_internal_dots_and_spaces(
+    tmp_path: Path,
+) -> None:
+    wheel = make_wheel(
+        tmp_path,
+        extra_members={"fluxion/data/file name.with.dots.txt": b"x"},
+    )
+    assert_valid(run_validator(wheel))
+
+
+def test_accepts_explicit_directory_entries(tmp_path: Path) -> None:
+    wheel = make_wheel(
+        tmp_path,
+        unrecorded_members={
+            "fluxion/": b"",
+            f"{DIST_INFO}/": b"",
+        },
+    )
+    assert_valid(run_validator(wheel))
