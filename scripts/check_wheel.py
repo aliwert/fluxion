@@ -890,11 +890,20 @@ def check_wheel(wheel: Path, python_version: str, platform: str, root: Path) -> 
                 SUPPORTED_WHEEL_VERSIONS,
             )
 
+            license_path = f"{dist_info}/licenses/LICENSE"
+            if license_path not in files:
+                fail(f"wheel is missing {license_path!r}")
+            license_text = read_member_text(archive, license_path, MAX_METADATA_BYTES)
+            if "MIT License" not in license_text:
+                fail("wheel license file does not contain MIT license text")
+            if "Permission is hereby granted" not in license_text:
+                fail("wheel license file does not contain MIT license text")
+
             if read_metadata(metadata, "Name") != [DISTRIBUTION]:
                 fail("unexpected package name metadata")
             if read_metadata(metadata, "Version") != [parsed.version]:
                 fail("wheel filename and metadata versions differ")
-            if read_metadata(metadata, "Requires-Python") != [">=3.10"]:
+            if read_metadata(metadata, "Requires-Python") != [">=3.10, <3.15"]:
                 fail("unexpected Requires-Python metadata")
             if read_metadata(metadata, "License") != ["MIT"]:
                 fail("unexpected License metadata")

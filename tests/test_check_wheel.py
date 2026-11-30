@@ -18,7 +18,12 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "scripts" / "check_wheel.py"
 PYTHON_VERSION = "3.10"
 ABI = "cp310"
-DIST_INFO = "fluxion-0.1.0.dist-info"
+DIST_INFO = "fluxion-1.0.0.dist-info"
+LICENSE_PATH = f"{DIST_INFO}/licenses/LICENSE"
+LICENSE_TEXT = (
+    b"MIT License\n\n"
+    b"Permission is hereby granted, free of charge, to any person obtaining a copy.\n"
+)
 MACOS_PLATFORM = "macosx_11_0_arm64"
 MACOS_X86_64_PLATFORM = "macosx_11_0_x86_64"
 LINUX_PLATFORM = "manylinux_2_17_x86_64"
@@ -313,9 +318,9 @@ def metadata() -> bytes:
     return (
         b"Metadata-Version: 2.4\n"
         b"Name: fluxion\n"
-        b"Version: 0.1.0\n"
+        b"Version: 1.0.0\n"
         b"License: MIT\n"
-        b"Requires-Python: >=3.10\n"
+        b"Requires-Python: >=3.10, <3.15\n"
     )
 
 
@@ -450,6 +455,7 @@ def make_wheel(
     members = source_members()
     members[f"{DIST_INFO}/METADATA"] = metadata()
     members[f"{DIST_INFO}/WHEEL"] = wheel_metadata(wheel_tags)
+    members[LICENSE_PATH] = LICENSE_TEXT
     members[extension] = binary
     if extra_members:
         members.update(extra_members)
@@ -462,7 +468,7 @@ def make_wheel(
         record = record_transform(record)
 
     if filename is None:
-        filename = f"fluxion-0.1.0-{abi}-{abi}-{filename_platform}.whl"
+        filename = f"fluxion-1.0.0-{abi}-{abi}-{filename_platform}.whl"
     wheel = tmp_path / filename
     unrecorded = unrecorded_members or {}
     ordered_names = [
@@ -621,7 +627,7 @@ def test_rejects_filename_wheel_tag_mismatch(tmp_path: Path) -> None:
 def test_rejects_incompatible_python_abi(tmp_path: Path) -> None:
     wheel = make_wheel(
         tmp_path,
-        filename="fluxion-0.1.0-cp311-cp311-macosx_11_0_arm64.whl",
+        filename="fluxion-1.0.0-cp311-cp311-macosx_11_0_arm64.whl",
     )
     assert_rejected(run_validator(wheel), "expected Python tag")
 
@@ -642,7 +648,7 @@ def test_rejects_missing_record_entry(tmp_path: Path) -> None:
 
 
 def test_rejects_malformed_zip(tmp_path: Path) -> None:
-    wheel = tmp_path / "fluxion-0.1.0-cp310-cp310-macosx_11_0_arm64.whl"
+    wheel = tmp_path / "fluxion-1.0.0-cp310-cp310-macosx_11_0_arm64.whl"
     wheel.write_text("not a zip archive")
     assert_rejected(run_validator(wheel), "invalid ZIP archive")
 
@@ -780,7 +786,7 @@ def test_rejects_malformed_record_csv(tmp_path: Path) -> None:
 def test_rejects_invalid_wheel_filename(tmp_path: Path) -> None:
     wheel = make_wheel(
         tmp_path,
-        filename="fluxion-0.1.0-cp310-cp310.whl",
+        filename="fluxion-1.0.0-cp310-cp310.whl",
     )
     assert_rejected(run_validator(wheel), "unexpected wheel filename")
 
@@ -990,9 +996,9 @@ def test_accepts_folded_requires_python(tmp_path: Path) -> None:
     custom = (
         b"Metadata-Version: 2.4\n"
         b"Name: fluxion\n"
-        b"Version: 0.1.0\n"
+        b"Version: 1.0.0\n"
         b"License: MIT\n"
-        b"Requires-Python: >=3.10\n"
+        b"Requires-Python: >=3.10, <3.15\n"
         b"\t\n"
     )
     wheel = make_wheel(
@@ -1006,10 +1012,10 @@ def test_rejects_folded_requires_python_range(tmp_path: Path) -> None:
     custom = (
         b"Metadata-Version: 2.4\n"
         b"Name: fluxion\n"
-        b"Version: 0.1.0\n"
+        b"Version: 1.0.0\n"
         b"License: MIT\n"
-        b"Requires-Python: >=3.10,\n"
-        b" <3.15\n"
+        b"Requires-Python: >=3.10, <3.15,\n"
+        b" <3.16\n"
     )
     wheel = make_wheel(
         tmp_path,
@@ -1023,9 +1029,9 @@ def test_rejects_duplicate_metadata_header(tmp_path: Path) -> None:
         b"Metadata-Version: 2.4\n"
         b"Name: fluxion\n"
         b"Name: evil\n"
-        b"Version: 0.1.0\n"
+        b"Version: 1.0.0\n"
         b"License: MIT\n"
-        b"Requires-Python: >=3.10\n"
+        b"Requires-Python: >=3.10, <3.15\n"
     )
     wheel = make_wheel(
         tmp_path,
@@ -1038,8 +1044,8 @@ def test_rejects_missing_required_metadata(tmp_path: Path) -> None:
     custom = (
         b"Metadata-Version: 2.4\n"
         b"Name: fluxion\n"
-        b"Version: 0.1.0\n"
-        b"Requires-Python: >=3.10\n"
+        b"Version: 1.0.0\n"
+        b"Requires-Python: >=3.10, <3.15\n"
     )
     wheel = make_wheel(
         tmp_path,
@@ -1169,13 +1175,23 @@ def test_rejects_invalid_wheel_versions(
     assert_rejected(run_validator(wheel), fragment)
 
 
+def test_rejects_missing_license_file(tmp_path: Path) -> None:
+    wheel = make_wheel(tmp_path, omit=(LICENSE_PATH,))
+    assert_rejected(run_validator(wheel), "licenses/LICENSE")
+
+
+def test_rejects_license_file_without_mit_text(tmp_path: Path) -> None:
+    wheel = make_wheel(tmp_path, extra_members={LICENSE_PATH: b"not a license\n"})
+    assert_rejected(run_validator(wheel), "does not contain MIT license text")
+
+
 def test_rejects_malformed_metadata(tmp_path: Path) -> None:
     custom = (
         b"Metadata-Version: 2.4\n"
         b"Name fluxion\n"
-        b"Version: 0.1.0\n"
+        b"Version: 1.0.0\n"
         b"License: MIT\n"
-        b"Requires-Python: >=3.10\n"
+        b"Requires-Python: >=3.10, <3.15\n"
     )
     wheel = make_wheel(
         tmp_path,
